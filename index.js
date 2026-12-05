@@ -359,7 +359,9 @@ const defaultSettings = {
     // Thời gian chờ yêu cầu API độc lập (giây). Claude / trạm trung chuyển bên thứ 3 xuất YAML dài thường >2min, mặc định cho 5 min.
     indepTimeout: 300,
     // Đầu ra dạng luồng (Stream). Bật mặc định để tránh lỗi 504 Gateway Timeout của Cloudflare / backend SillyTavern / trạm trung chuyển.
-    indepStream: true
+    indepStream: true,
+    // Chèn sẵn lượt Assistant (Prefill) ở cuối prompt. Tắt mặc định để tránh lỗi 400 "Requests ending with a model turn are not supported" trên Gemini / Claude 4.6 / các model mới.
+    usePrefill: false
     // max_tokens được resolveMaxTokens() tự động suy luận theo tên mô hình, không đặt trong cài đặt
 };
 
@@ -1012,7 +1014,10 @@ async function runGeneration(data, apiConfig, isTemplateMode = false) {
     }
 
     let userMessageContent = "";
-    let prefillContent = "```yaml\nThông tin cơ bản:"; 
+    const currentTemplateTrimmed = (getCurrentTemplate() || "").trimStart();
+    let prefillContent = currentTemplateTrimmed.startsWith("Thông tin cơ bản:")
+        ? "```yaml\nThông tin cơ bản:"
+        : "```yaml\n";
 
     if (isTemplateMode) {
         const isRefine = data.mode === 'refine';
@@ -1130,6 +1135,7 @@ async function runGeneration(data, apiConfig, isTemplateMode = false) {
     console.log(`[PW] Sending Prompt... Mode: ${isNpcMode ? 'NPC' : 'User'}${selectedAvatarImages.length ? ` [+${selectedAvatarImages.length} images]` : ''}`);
     
     let responseContent = "";
+    let usedPrefill = false;
     const controller = new AbortController();
     // Thời gian chờ có thể định cấu hình: mặc định 300 giây (từ v3.4), trước đây được mã hóa cứng là 120 giây, Claude / trạm trung chuyển thường xuyên bị quá giờ
     const timeoutSec = Number(apiConfig && apiConfig.indepTimeout) > 0
@@ -1141,8 +1147,12 @@ async function runGeneration(data, apiConfig, isTemplateMode = false) {
     const useStream = (apiConfig && typeof apiConfig.indepStream === 'boolean')
         ? apiConfig.indepStream
         : getIndepStreamEnabled();
+    // Bật/tắt Prefill (lượt assistant ở cuối): mặc định OFF để tương thích Gemini / Claude 4.6 / các model không hỗ trợ kết thúc bằng lượt model (lỗi 400).
+    const usePrefill = (apiConfig && typeof apiConfig.usePrefill === 'boolean')
+        ? apiConfig.usePrefill
+        : getPrefillEnabled();
     // max_tokens được suy luận tự động bởi resolveMaxTokens() theo tên mô hình, không còn do người dùng cấu hình
-    console.log(`[PW] Request timeout=${timeoutSec}s, stream=${useStream}`);
+    console.log(`[PW] Request timeout=${timeoutSec}s, stream=${useStream}, prefill=${usePrefill}`);
 
     try {
         const promptArray = [];
@@ -1168,7 +1178,10 @@ async function runGeneration(data, apiConfig, isTemplateMode = false) {
         
         const promptArrayNoPrefill = promptArray.map(m => ({ ...m }));
 
-        if (prefillContent) promptArray.push({ role: 'assistant', content: prefillContent });
+        if (usePrefill && prefillContent) {
+            promptArray.push({ role: 'assistant', content: prefillContent });
+            usedPrefill = true;
+        }
 
         updateDebugView(promptArray);
 
@@ -1301,27 +1314,50 @@ async function runGeneration(data, apiConfig, isTemplateMode = false) {
             }
         };
 
+        const isPrefillRejectedError = (err) => {
+            const errStr = (err && (err.message || err.toString()) || '').toString();
+            const errLower = errStr.toLowerCase();
+            return errLower.includes('400')
+                || errLower.includes('bad request')
+                || errLower.includes('invalid')
+                || errLower.includes('model turn')
+                || errLower.includes('prefill')
+                || errLower.includes('end with a user')
+                || errLower.includes('last message')
+                || errLower.includes('assistant message')
+                || errLower.includes('not supported');
+        };
+
         try {
             responseContent = await doRequest(promptArray);
+            // Một số trường hợp API chính (TavernHelper.generateRaw) nuốt lỗi 400 và trả về rỗng khi có prefill
+            if (!responseContent && usedPrefill) {
+                console.warn("[PW] Empty response with prefill enabled, retrying without prefill...");
+                toastr.info("API không trả về kết quả khi dùng Prefill, đang tự động thử lại không kèm Prefill...");
+                usedPrefill = false;
+                updateDebugView(promptArrayNoPrefill);
+                responseContent = await doRequest(promptArrayNoPrefill);
+            }
         } catch (err) {
             // Phân loại:
             //   1) Hết giờ do chúng ta tự kích hoạt (timedOutBySelf) —— Báo hết giờ rõ ràng + hướng dẫn, không tự động thử lại (thử lại cũng sẽ hết giờ)
             //   2) Các lỗi AbortError / lỗi tầng mạng khác (TypeError: Failed to fetch, v.v.) —— Đưa ra nguyên nhân tầng mạng
-            //   3) 400 / Bad Request + có prefill —— Bỏ prefill và thử lại (logic tương thích cũ)
+            //   3) Lỗi 400 / không hỗ trợ Prefill (model turn, prefill, ...) khi đang bật prefill —— Bỏ prefill và thử lại
             //   4) Khác —— Ném lỗi nguyên bản
             const errStr = (err && (err.message || err.toString()) || '').toString();
             const errLower = errStr.toLowerCase();
             const isAbort = err && (err.name === 'AbortError' || errLower.includes('abort'));
             const isNetwork = err && (err.name === 'TypeError' || errLower.includes('failed to fetch') || errLower.includes('networkerror'));
-            const isBadRequest = errLower.includes('400') || errLower.includes('bad request') || errLower.includes('invalid');
 
             if (timedOutBySelf || (isAbort && controller.signal.aborted)) {
                 throw new Error(`Yêu cầu quá giờ (${timeoutSec}s): Trạm trung chuyển bên thứ 3 / Claude phản hồi quá chậm. Có thể tăng giá trị này trong "Cài đặt API → Thời gian chờ yêu cầu" (khuyến nghị 300~600 giây), hoặc kiểm tra độ ổn định của trạm trung chuyển / mạng.`);
             }
 
-            if (prefillContent && isBadRequest) {
-                console.warn("[PW] Generation failed (400/Bad Request), retrying without prefill...", err);
-                toastr.info("API trả về lỗi 400 (Có thể là mô hình như Gemini không hỗ trợ Prefill), đang thử lại với chế độ tương thích...");
+            if (usedPrefill && isPrefillRejectedError(err)) {
+                console.warn("[PW] Generation failed (prefill not supported / 400), retrying without prefill...", err);
+                toastr.info("API trả về lỗi 400 / không hỗ trợ Prefill (ví dụ Gemini hoặc model mới), đang thử lại ở chế độ tương thích...");
+                usedPrefill = false;
+                updateDebugView(promptArrayNoPrefill);
                 responseContent = await doRequest(promptArrayNoPrefill);
             } else if (isNetwork) {
                 throw new Error(`Yêu cầu mạng thất bại: ${errStr}. Vui lòng kiểm tra địa chỉ trạm trung chuyển, API Key, kết nối mạng (Proxy / VPN mạng công ty có thể đã chặn).`);
@@ -1340,16 +1376,21 @@ async function runGeneration(data, apiConfig, isTemplateMode = false) {
     if (!responseContent) throw new Error("API trả về rỗng (Empty Response)");
     lastRawResponse = responseContent;
 
-    const yamlRegex = /```(?:yaml)?\n([\s\S]*?)```/i;
+    const yamlRegex = /```(?:ya?ml)?\s*\r?\n([\s\S]*?)```/i;
     const match = responseContent.match(yamlRegex);
     
     if (match && match[1]) {
         responseContent = match[1].trim(); 
     } else {
-        if (prefillContent && !responseContent.startsWith(prefillContent) && !responseContent.startsWith("```yaml")) {
+        if (usedPrefill && prefillContent && !responseContent.startsWith(prefillContent) && !responseContent.startsWith("```yaml")) {
             const trimRes = responseContent.trim();
-            if (!trimRes.startsWith("```yaml") && (trimRes.startsWith("Tên") || trimRes.startsWith("  Tên") || trimRes.startsWith("Thông tin cơ bản"))) {
-                 responseContent = prefillContent + responseContent;
+            if (
+                prefillContent.includes("Thông tin cơ bản:") &&
+                !trimRes.startsWith("```") &&
+                !trimRes.startsWith("Thông tin cơ bản") &&
+                (trimRes.startsWith("Tên") || trimRes.startsWith("  Tên"))
+            ) {
+                responseContent = prefillContent + "\n" + responseContent.replace(/^\r?\n/, "");
             }
         }
         responseContent = responseContent.replace(/^```[a-z]*\s*/i, '').replace(/\s*```$/, '').trim();
@@ -1566,6 +1607,18 @@ function getIndepStreamEnabled() {
         }
     } catch {}
     return true;
+}
+
+function getPrefillEnabled() {
+    try {
+        const $el = (typeof $ === 'function') ? $('#pw-use-prefill') : null;
+        if ($el && $el.length) return !!$el.prop('checked');
+        const saved = loadState();
+        if (saved && saved.localConfig && typeof saved.localConfig.usePrefill === 'boolean') {
+            return saved.localConfig.usePrefill;
+        }
+    } catch {}
+    return false;
 }
 
 // Tự động suy luận max_tokens hợp lý dựa theo tên mô hình, không cần người dùng cấu hình.
@@ -2323,6 +2376,15 @@ async function openCreatorPopup() {
         <div class="pw-scroll-area">
             <div class="pw-card-section">
                 <div class="pw-row"><label>Nguồn API</label><select id="pw-api-source" class="pw-input" style="flex:1;"><option value="main" ${config.apiSource === 'main' ? 'selected' : ''}>API chính</option><option value="independent" ${config.apiSource === 'independent' ? 'selected' : ''}>API độc lập</option></select></div>
+                <div class="pw-row" style="margin-top:8px;">
+                    <label title="Khi bật, plugin sẽ chèn một lượt Assistant mồi (prefill) ở cuối prompt. Tắt mặc định để tránh lỗi 400 'Requests ending with a model turn are not supported' trên Gemini, Claude 4.6 và các model mới.">Điền sẵn đầu ra (Prefill)</label>
+                    <div style="flex:1; display:flex; align-items:center; gap:8px;">
+                        <label style="display:inline-flex; align-items:center; gap:6px; cursor:pointer;">
+                            <input type="checkbox" id="pw-use-prefill" ${config.usePrefill === true ? 'checked' : ''}>
+                            <span style="opacity:0.85;">Bật (Tắt mặc định để tương thích Gemini / model mới)</span>
+                        </label>
+                    </div>
+                </div>
                 <div id="pw-indep-settings" style="display:${config.apiSource === 'independent' ? 'flex' : 'none'}; flex-direction:column; gap:15px; margin-top:8px;">
                     
                     <div class="pw-row" style="padding-bottom: 12px; border-bottom: 1px dashed var(--SmartThemeBorderColor);">
@@ -3412,6 +3474,8 @@ function bindEvents() {
                 if (timeoutInput > 0) currentLc.indepTimeout = Math.min(1800, Math.max(30, timeoutInput));
                 const $streamEl = $('#pw-indep-stream');
                 if ($streamEl.length) currentLc.indepStream = $streamEl.prop('checked');
+                const $prefillEl = $('#pw-use-prefill');
+                if ($prefillEl.length) currentLc.usePrefill = $prefillEl.prop('checked');
                 // max_tokens 现在由 resolveMaxTokens() 按模型名自动推断，不再有 UI 可配置
                 currentLc.extraBooks = window.pwExtraBooks ||[];
 
@@ -3441,7 +3505,7 @@ function bindEvents() {
         }, 1200); 
     };           
     
-    $(document).on('input.pw change.pw', '#pw-request, #pw-result-text, #pw-wi-toggle, #pw-indep-stream, .pw-input, .pw-select', saveCurrentState);
+    $(document).on('input.pw change.pw', '#pw-request, #pw-result-text, #pw-wi-toggle, #pw-indep-stream, #pw-use-prefill, .pw-input, .pw-select', saveCurrentState);
 
     // --- Chuyển đổi tiêu điểm Textbox: Nhấp vào đâu thì mở rộng phần đó ---
     $(document).on('focus.pw', '#pw-request', function() {
